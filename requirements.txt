@@ -1,0 +1,9 @@
+fastapi==0.141.1
+uvicorn[standard]==0.52.1
+httpx==0.28.1
+groq==1.6.0
+edge-tts==7.2.8
+python-dotenv==1.2.2
+python-multipart==0.0.32
+miniaudio==1.71
+pydantic==2.13.4
