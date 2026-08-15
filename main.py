@@ -30,11 +30,9 @@ except ImportError:
 
 if TYPE_CHECKING:
     import asyncpg as asyncpg_types
-
-DATABASE_URL = os.getenv("DATABASE_URL")  
-
-
 load_dotenv()
+
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 __version__ = "main"
 
