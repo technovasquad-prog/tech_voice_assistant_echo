@@ -1,15 +1,22 @@
+databases:
+  - name: echo-db
+    databaseName: echo_dev
+    plan: free   # match whatever plan you picked in step 1
+
 services:
   - type: web
     name: echo-backend
     runtime: python
     pythonVersion: "3.11"
     buildCommand: pip install -r requirements.txt
-    # $PORT is injected by Render at runtime — do not hardcode a port number.
-    # --proxy-headers trusts X-Forwarded-* from Render's edge proxy so client
-    # IP/scheme show up correctly in logs instead of always looking local.
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT --proxy-headers
     healthCheckPath: /health
     envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: echo-db
+          property: connectionString
+
       # ── Required — Groq powers STT, LLM, and tool-calling ────────────
       - key: GROQ_API_KEY
         sync: false
@@ -33,7 +40,6 @@ services:
         sync: false
 
       # ── Admin routes (/sessions, /reminders, /reminder, /clear/{id}) ──
-      # Without this set, those routes 500 and startup logs a warning.
       - key: ADMIN_API_KEY
         sync: false
 
@@ -43,11 +49,11 @@ services:
         value: Asia/Kolkata
 
       # ── Hardening — all optional, safe defaults already in code ───────
-      - key: LOG_LEVEL              # DEBUG | INFO | WARNING | ERROR
+      - key: LOG_LEVEL
         value: INFO
-      - key: ALLOWED_ORIGINS        # comma-separated list, or "*" for all
+      - key: ALLOWED_ORIGINS
         value: "*"
-      - key: MAX_CHAT_TEXT_CHARS    # /chat request body text cap
+      - key: MAX_CHAT_TEXT_CHARS
         value: "4000"
-      - key: MAX_AUDIO_UPLOAD_BYTES # /talk upload cap, in bytes (15MB)
+      - key: MAX_AUDIO_UPLOAD_BYTES
         value: "15728640"

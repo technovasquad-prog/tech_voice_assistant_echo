@@ -7,3 +7,4 @@ python-dotenv==1.2.2
 python-multipart==0.0.32
 miniaudio==1.71
 pydantic==2.13.4
+asyncpg==0.30.0

@@ -12,7 +12,7 @@ import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo
 import re
 from enum import Enum
@@ -22,6 +22,16 @@ from fastapi import FastAPI, Depends, File, Header, HTTPException, Query, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
+
+try:
+    import asyncpg
+except ImportError:
+    asyncpg = None
+
+if TYPE_CHECKING:
+    import asyncpg as asyncpg_types
+
+DATABASE_URL = os.getenv("DATABASE_URL")  
 
 
 load_dotenv()
@@ -67,6 +77,7 @@ MAX_AUDIO_UPLOAD_BYTES = int(os.getenv("MAX_AUDIO_UPLOAD_BYTES", str(15 * 1024 *
 
 def validate_config_or_die() -> None:
     problems = []
+ 
 
     if not GROQ_API_KEY:
         problems.append(
@@ -86,6 +97,8 @@ def validate_config_or_die() -> None:
             "ADMIN_API_KEY is not set — /sessions and /clear/{session_id} will "
             "return 500 until this is set, refusing to run unauthenticated."
         )
+    if not DATABASE_URL:
+        problems.append("DATABASE_URL is not set — Postgres connection required.")
 
     if problems:
         for p in problems:
@@ -367,11 +380,10 @@ EDGE_VOICE_MAP: dict[str, str] = {
 # (100-300ms+) on every outbound call instead of a reused, keep-alive
 # connection. Creating these ONCE at startup and reusing them is the biggest
 # code-level latency win here.
-
 HTTP_CLIENT: httpx.AsyncClient | None = None
 GROQ_CLIENT = None
 REMINDER_TASK: asyncio.Task | None = None
-
+DB_POOL: "asyncpg_types.Pool | None" = None
 
 # ─── LIFESPAN ───────────────────────────────────────────────────────────────
 # Replaces the three separate @app.on_event("startup"/"shutdown") handlers.
@@ -379,12 +391,13 @@ REMINDER_TASK: asyncio.Task | None = None
 # the old version never cancelled the background reminder-scheduler task on
 # shutdown — it just leaked on every reload/redeploy. This does validation,
 # client setup, and task lifecycle in one place.
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global HTTP_CLIENT, GROQ_CLIENT, REMINDER_TASK
+    global HTTP_CLIENT, GROQ_CLIENT, REMINDER_TASK, DB_POOL
 
     validate_config_or_die()
+
+    DB_POOL = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
 
     HTTP_CLIENT = httpx.AsyncClient(
         timeout=30,
@@ -409,6 +422,8 @@ async def lifespan(app: FastAPI):
             pass
     if HTTP_CLIENT is not None:
         await HTTP_CLIENT.aclose()
+    if DB_POOL is not None:
+        await DB_POOL.close()
     logger.info("Echo backend shut down cleanly")
 
 
@@ -452,18 +467,12 @@ class ReminderRequest(BaseModel):
     dosage: str | None = None   # only set when it's a medication reminder
 
 
-# session_id -> list of {"role": "user"|"assistant", "content": str}
-SESSIONS: dict[str, list[dict]] = {}
-
-# Simple in-memory profile store  { session_id -> {name, language, ...} }
-PROFILES: dict[str, dict] = {}
-
-# In-memory medication/reminder store, keyed by reminder id for O(1)
-# lookup/delete instead of scanning a list. All state here is still
-# process-memory only and resets on Render restarts — Postgres via asyncpg
-# is the planned fix, not yet wired in.
-medications: dict[str, dict] = {}
-
+async def ensure_session(session_id: str) -> None:
+    """profiles row must exist first — messages/reminders FK to it."""
+    await DB_POOL.execute(
+        "INSERT INTO profiles (session_id) VALUES ($1) ON CONFLICT (session_id) DO NOTHING",
+        session_id,
+    )
 
 # ─── TOOLS (LLM function calling) ──────────────────────────────────────────────
 ADD_REMINDER_TOOL = {
@@ -507,60 +516,90 @@ def normalize_reminder_time(raw: str) -> str:
     except (ValueError, AttributeError):
         return raw  # leave as-is; scheduler just won't match a bad value
 
-def run_tool_call(name: str, args: dict, session_id: str) -> dict:
+    
+async def run_tool_call(name: str, args: dict, session_id: str) -> dict:
     if name == "add_reminder":
         reminder_time = normalize_reminder_time(args.get("reminder_time") or "")
         med_id = uuid.uuid4().hex[:8]
-        med = {
-            "id":            med_id,
-            "session_id":    session_id,
-            "reminder_text": (args.get("reminder_text") or "").strip(),
-            "dosage":        (args.get("dosage") or "").strip() or None,
-            "reminder_time": reminder_time,
-            "status":        "pending",
-        }
-        if not med["reminder_text"] or not med["reminder_time"]:
+        reminder_text = (args.get("reminder_text") or "").strip()
+        dosage = (args.get("dosage") or "").strip() or None
+
+        if not reminder_text or not reminder_time:
             return {"ok": False, "error": "reminder_text and reminder_time are required"}
 
         tz = ZoneInfo(REMINDER_TIMEZONE)
         now = datetime.now(tz)
+        status = "pending"
+        fire_at = None
         try:
             hh, mm = (int(x) for x in reminder_time.split(":"))
             fire_at = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
             if fire_at <= now:
                 fire_at += timedelta(days=1)
-            med["fire_at"] = fire_at.isoformat()
         except (ValueError, AttributeError):
-            med["fire_at"] = None
-            med["status"] = "failed"          # <-- ADD THIS LINE
+            status = "failed"
             logger.warning(
                 "[%s] add_reminder got unparseable reminder_time %r — reminder "
                 "will never fire", session_id, reminder_time,
             )
 
-        medications[med_id] = med
+        await ensure_session(session_id)
+        await DB_POOL.execute(
+            """INSERT INTO reminders (id, session_id, reminder_text, dosage, reminder_time, fire_at, status)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)""",
+            med_id, session_id, reminder_text, dosage, reminder_time, fire_at, status,
+        )
+        med = {
+            "id": med_id, "session_id": session_id, "reminder_text": reminder_text,
+            "dosage": dosage, "reminder_time": reminder_time,
+            "fire_at": fire_at.isoformat() if fire_at else None, "status": status,
+        }
         logger.info("[%s] tool add_reminder -> %s", session_id, med)
         return {"ok": True, "reminder": med}
 
     return {"ok": False, "error": f"Unknown tool: {name}"}
 # ─── SESSION ──────────────────────────────────────────────────────────────────
 
+async def get_history(session_id: str) -> list[dict]:
+    rows = await DB_POOL.fetch(
+        "SELECT role, content FROM messages WHERE session_id = $1 ORDER BY id ASC",
+        session_id,
+    )
+    return [{"role": r["role"], "content": r["content"]} for r in rows]
 
 
+async def append_message(session_id: str, role: str, content: str) -> None:
+    await ensure_session(session_id)
+    await DB_POOL.execute(
+        "INSERT INTO messages (session_id, role, content) VALUES ($1, $2, $3)",
+        session_id, role, content,
+    )
 
-def get_history(session_id: str) -> list[dict]:
-    if session_id not in SESSIONS:
-        SESSIONS[session_id] = []
-    return SESSIONS[session_id]
+
+async def remove_last_message(session_id: str) -> None:
+    """Used to roll back a user turn if the LLM call fails."""
+    await DB_POOL.execute(
+        "DELETE FROM messages WHERE id = "
+        "(SELECT id FROM messages WHERE session_id = $1 ORDER BY id DESC LIMIT 1)",
+        session_id,
+    )
 
 
 MAX_HISTORY_ENTRIES = 40  # 20 user/assistant turns
 
 
-def trim_history(history: list[dict]) -> None:
-    """Keep only the most recent MAX_HISTORY_ENTRIES messages (in place)."""
-    if len(history) > MAX_HISTORY_ENTRIES:
-        del history[: len(history) - MAX_HISTORY_ENTRIES]
+async def trim_history(session_id: str) -> None:
+    await DB_POOL.execute(
+        """
+        DELETE FROM messages
+        WHERE session_id = $1 AND id NOT IN (
+            SELECT id FROM messages WHERE session_id = $1
+            ORDER BY id DESC LIMIT $2
+        )
+        """,
+        session_id, MAX_HISTORY_ENTRIES,
+    )
+
 
 # ─── STT ──────────────────────────────────────────────────────────────────────
 
@@ -628,7 +667,6 @@ async def send_whatsapp_message(to: str, text: str) -> None:
 REMINDER_POLL_SECONDS = 30       # how often the loop checks for due reminders
 REMINDER_MAX_ATTEMPTS = 5        # give up retrying a send after this many failures
 REMINDER_RETENTION_HOURS = 24    # <-- ADD THIS LINE — how long to keep sent/failed entries
-
 async def reminder_scheduler_loop() -> None:
     """Runs forever in the background. Every REMINDER_POLL_SECONDS, checks whether
     any pending reminder's fire_at datetime has arrived (in REMINDER_TIMEZONE), and
@@ -640,72 +678,59 @@ async def reminder_scheduler_loop() -> None:
         while True:
             try:
                 now = datetime.now(tz)
-
                 cutoff = now - timedelta(hours=REMINDER_RETENTION_HOURS)
-                stale_ids = [
-                    mid for mid, m in medications.items()
-                    if m["status"] in ("sent", "failed")
-                    and m.get("fire_at")
-                    and datetime.fromisoformat(m["fire_at"]) < cutoff
-                ]
-                for mid in stale_ids:
-                    del medications[mid]
-                if stale_ids:
-                    logger.info("[Scheduler] cleaned up %d stale reminder(s)", len(stale_ids))
 
-                for med in list(medications.values()):
-                    if med["status"] != "pending":
-                        continue
+                result = await DB_POOL.execute(
+                    "DELETE FROM reminders WHERE status IN ('sent','failed') AND fire_at < $1",
+                    cutoff,
+                )
+                deleted = int(result.split()[-1]) if result else 0
+                if deleted:
+                    logger.info("[Scheduler] cleaned up %d stale reminder(s)", deleted)
 
-                    fire_at_raw = med.get("fire_at")
-                    if not fire_at_raw:
-                        continue
-
-                    try:
-                        fire_at = datetime.fromisoformat(fire_at_raw)
-                    except ValueError:
-                        logger.error(
-                            "[Scheduler] reminder %s has unparseable fire_at %r — marking failed",
-                            med.get("id"), fire_at_raw,
-                        )
-                        med["status"] = "failed"
-                        continue
-
-                    if now < fire_at:
-                        continue
-
-                    reminder_text = med.get("reminder_text", "")
-                    dosage = med.get("dosage")
+                due_rows = await DB_POOL.fetch(
+                    "SELECT * FROM reminders WHERE status = 'pending' AND fire_at <= $1",
+                    now,
+                )
+                for row in due_rows:
+                    med = dict(row)
+                    reminder_text, dosage = med["reminder_text"], med["dosage"]
                     text = (
                         f"⏰ Reminder: take {reminder_text} ({dosage})"
                         if dosage
                         else f"⏰ Reminder: {reminder_text}"
                     )
 
-                    session_id = med.get("session_id", "")
+                    session_id = med["session_id"]
                     if session_id.startswith("whatsapp_"):
                         phone = session_id[len("whatsapp_"):]
                         try:
                             await send_whatsapp_message(phone, text)
                         except Exception:
-                            attempts = med.get("attempts", 0) + 1
-                            med["attempts"] = attempts
+                            attempts = med["attempts"] + 1
                             if attempts >= REMINDER_MAX_ATTEMPTS:
-                                med["status"] = "failed"
+                                await DB_POOL.execute(
+                                    "UPDATE reminders SET status='failed', attempts=$1 WHERE id=$2",
+                                    attempts, med["id"],
+                                )
                                 logger.error(
                                     "[Scheduler] reminder %s to %s failed %d times — giving up",
                                     med["id"], phone, attempts,
                                 )
                             else:
+                                await DB_POOL.execute(
+                                    "UPDATE reminders SET attempts=$1 WHERE id=$2",
+                                    attempts, med["id"],
+                                )
                                 logger.exception(
                                     "[Scheduler] failed to send reminder %s to %s (attempt %d/%d)",
                                     med["id"], phone, attempts, REMINDER_MAX_ATTEMPTS,
                                 )
                             continue
-                        med["status"] = "sent"
+                        await DB_POOL.execute("UPDATE reminders SET status='sent' WHERE id=$1", med["id"])
                         logger.info("[Scheduler] sent reminder %s to %s", med["id"], phone)
                     else:
-                        med["status"] = "sent"
+                        await DB_POOL.execute("UPDATE reminders SET status='sent' WHERE id=$1", med["id"])
                         logger.info(
                             "[Scheduler] reminder %s due but session %r has no push "
                             "channel; marked sent", med["id"], session_id,
@@ -759,7 +784,7 @@ async def llm_groq(history: list[dict], session_id: str, channel: str = "text") 
                 args = json.loads(tool_call.function.arguments)
             except (json.JSONDecodeError, TypeError):
                 args = {}
-            result = run_tool_call(tool_call.function.name, args, session_id)
+            result = await run_tool_call(tool_call.function.name, args, session_id)
             messages.append({
                 "role": "tool",
                 "tool_call_id": tool_call.id,
@@ -905,20 +930,18 @@ async def chat(
     if channel not in CHANNEL_PROMPTS:
         channel = "text"
 
-    history = get_history(session_id)
-
     text = body.text
     if not text or not text.strip():
         raise HTTPException(status_code=400, detail="Empty text")
 
-    history.append({"role": "user", "content": text.strip()})
+    await append_message(session_id, "user", text.strip())
+    history = await get_history(session_id)
     t2 = time.time()
     ai_reply = await chat_reply(history, session_id, channel=channel)
     llm_ms = int((time.time() - t2) * 1000)
-    history.append({"role": "assistant", "content": ai_reply})
-    trim_history(history)
+    await append_message(session_id, "assistant", ai_reply)
+    await trim_history(session_id)
     logger.info("[%s] /chat LLM %dms -> %r", session_id, llm_ms, ai_reply)
-
     total_ms = int((time.time() - t_start) * 1000)
 
     return JSONResponse({
@@ -963,7 +986,6 @@ async def talk(
     """
     t_start = time.time()
     session_id = x_session_id or "default"
-    history    = get_history(session_id)
 # ── 1. Stream-read with a size cap, so an oversized upload is rejected
     #    before the full payload is ever held in memory ────────────────────
     CHUNK_SIZE = 1024 * 1024  # 1MB per read
@@ -1002,13 +1024,16 @@ async def talk(
     logger.info("[%s] /talk STT %dms -> %r", session_id, stt_ms, transcript)
 
   
+  
     # ── 3. LLM ───────────────────────────────────────────────────────────────
-    history.append({"role": "user", "content": transcript.strip()})
+
+    await append_message(session_id, "user", transcript.strip())
+    history = await get_history(session_id)
     t2 = time.time()
     ai_reply = await chat_reply(history, session_id, channel="voice")
     llm_ms = int((time.time() - t2) * 1000)
-    history.append({"role": "assistant", "content": ai_reply})
-    trim_history(history)
+    await append_message(session_id, "assistant", ai_reply)
+    await trim_history(session_id)
     logger.info("[%s] /talk LLM %dms -> %r", session_id, llm_ms, ai_reply)
 
     ai_reply_for_tts = truncate_for_voice(ai_reply)
@@ -1062,46 +1087,59 @@ def verify_admin_key(x_api_key: str = Header(None)):
 # ─── SESSION MANAGEMENT ────────────────────────────────────────────────────────
 
 @app.get("/sessions", dependencies=[Depends(verify_admin_key)])
-def list_sessions():
-    return {"count": len(SESSIONS)}
+async def list_sessions():
+    count = await DB_POOL.fetchval("SELECT COUNT(*) FROM profiles")
+    return {"count": count}
 
 
 @app.delete("/clear/{session_id}", dependencies=[Depends(verify_admin_key)])
-def clear_session(session_id: str):
-    removed = session_id in SESSIONS
-    SESSIONS.pop(session_id, None)
+async def clear_session(session_id: str):
+    result = await DB_POOL.execute("DELETE FROM profiles WHERE session_id = $1", session_id)
+    removed = result.split()[-1] != "0"
     return {"status": "cleared" if removed else "not_found", "session_id": session_id}
 
 # ─── PROFILE ──────────────────────────────────────────────────────────────────
 
 @app.get("/profile/{session_id}")
-def get_profile(session_id: str):
+async def get_profile(session_id: str):
     """Phase 2 — return stored profile for a session."""
-    return {"session_id": session_id, "profile": PROFILES.get(session_id, {})}
+    row = await DB_POOL.fetchrow(
+        "SELECT name, language, timezone FROM profiles WHERE session_id = $1", session_id
+    )
+    profile = {k: v for k, v in dict(row).items() if v is not None} if row else {}
+    return {"session_id": session_id, "profile": profile}
 
 
 @app.post("/profile/{session_id}")
-def update_profile(session_id: str, body: ProfileRequest):
+async def update_profile(session_id: str, body: ProfileRequest):
     """Phase 2 — upsert profile fields for a session. Fields are only
     updated when explicitly provided (not None) — sending an empty string
     clears a field, omitting it leaves the existing value untouched."""
-    profile = PROFILES.setdefault(session_id, {})
+    await ensure_session(session_id)
+    fields, values = [], []
     if body.name is not None:
-        profile["name"] = body.name.strip()
+        fields.append("name"); values.append(body.name.strip())
     if body.language is not None:
-        profile["language"] = body.language.strip()
+        fields.append("language"); values.append(body.language.strip())
     if body.timezone is not None:
-        profile["timezone"] = body.timezone.strip()
+        fields.append("timezone"); values.append(body.timezone.strip())
+    if fields:
+        set_clause = ", ".join(f"{f} = ${i + 2}" for i, f in enumerate(fields))
+        await DB_POOL.execute(f"UPDATE profiles SET {set_clause} WHERE session_id = $1",
+                               session_id, *values)
+    row = await DB_POOL.fetchrow(
+        "SELECT name, language, timezone FROM profiles WHERE session_id = $1", session_id
+    )
+    profile = {k: v for k, v in dict(row).items() if v is not None}
     return {"session_id": session_id, "profile": profile}
 
 
 
 # ─── MEDICATION / REMINDERS ───────────────────────────────────────────────────
-
 @app.post("/reminder", dependencies=[Depends(verify_admin_key)])
-def add_reminder(body: ReminderRequest, x_session_id: str | None = Header(default=None)):
+async def add_reminder(body: ReminderRequest, x_session_id: str | None = Header(default=None)):
     """Phase 2 — add a reminder (manual/REST path, e.g. from a dashboard)."""
-    result = run_tool_call(
+    result = await run_tool_call(
         "add_reminder",
         {
             "reminder_text": body.reminder_text,
@@ -1116,48 +1154,53 @@ def add_reminder(body: ReminderRequest, x_session_id: str | None = Header(defaul
 
 
 @app.get("/reminders", dependencies=[Depends(verify_admin_key)])
-def get_reminders(session_id: str | None = None):
+async def get_reminders(session_id: str | None = None):
     """List reminders. Pass ?session_id=... to see only one user's reminders."""
-    items = list(medications.values()) if session_id is None else [
-        m for m in medications.values() if m.get("session_id") == session_id
-    ]
+    if session_id is None:
+        rows = await DB_POOL.fetch("SELECT * FROM reminders")
+    else:
+        rows = await DB_POOL.fetch("SELECT * FROM reminders WHERE session_id = $1", session_id)
+    items = [dict(r) for r in rows]
     return {"total": len(items), "reminders": items}
 
 
 @app.get("/check-reminders", dependencies=[Depends(verify_admin_key)])
-def check_reminders(current_time: str):
+async def check_reminders(current_time: str):
     """Check which reminders are due at the given time (HH:MM)."""
+    rows = await DB_POOL.fetch(
+        "SELECT id, reminder_text, dosage FROM reminders WHERE reminder_time = $1 AND status = 'pending'",
+        current_time,
+    )
     due = [
         {
-            "id":            m["id"],
-            "reminder_text": m["reminder_text"],
-            "dosage":        m["dosage"],
-            "message": (
-                f"Time to take {m['reminder_text']} ({m['dosage']})"
-                if m["dosage"] else f"Reminder: {m['reminder_text']}"
-            ),
+            "id": r["id"], "reminder_text": r["reminder_text"], "dosage": r["dosage"],
+            "message": (f"Time to take {r['reminder_text']} ({r['dosage']})"
+                        if r["dosage"] else f"Reminder: {r['reminder_text']}"),
         }
-        for m in medications.values()
-        if m["reminder_time"] == current_time and m["status"] == "pending"
+        for r in rows
     ]
     return {"current_time": current_time, "due_reminders": due}
 
+
 @app.delete("/medication/{med_id}", dependencies=[Depends(verify_admin_key)])
-def delete_medication(med_id: str):
-    if med_id not in medications:
+async def delete_medication(med_id: str):
+    result = await DB_POOL.execute("DELETE FROM reminders WHERE id = $1", med_id)
+    if result.split()[-1] == "0":
         raise HTTPException(status_code=404, detail="Medication not found")
-    del medications[med_id]
     return {"status": f"Deleted {med_id}"}
 
+
 @app.get("/status")
-def status():
+async def status():
     """Phase 5 — detailed runtime status."""
+    active_sessions = await DB_POOL.fetchval("SELECT COUNT(*) FROM profiles")
+    total_reminders = await DB_POOL.fetchval("SELECT COUNT(*) FROM reminders")
     return {
         "status":          "ok",
         "version":         __version__,
-        "active_sessions": len(SESSIONS),
-        "total_reminders": len(medications),
-        "total_profiles":  len(PROFILES),
+        "active_sessions": active_sessions,
+        "total_reminders": total_reminders,
+        "total_profiles":  active_sessions,
         "providers": {
             "stt": STT_PROVIDER,
             "llm": f"{LLM_PROVIDER}/llama-3.3-70b-versatile",
@@ -1272,7 +1315,6 @@ async def process_whatsapp_message(
     """Does the actual LLM call + WhatsApp send, AFTER Meta already got its 200."""
     t_start = time.time()
     session_id = f"whatsapp_{from_number}"
-    history = get_history(session_id)
 
     if voice_media_id:
         try:
@@ -1286,7 +1328,8 @@ async def process_whatsapp_message(
             await send_whatsapp_message(from_number, "Didn't catch that — could you resend?")
             return
 
-    history.append({"role": "user", "content": user_text.strip()})
+    await append_message(session_id, "user", user_text.strip())
+    history = await get_history(session_id)
     channel = "voice" if voice_media_id else "whatsapp"
 
     t_llm = time.time()
@@ -1294,15 +1337,15 @@ async def process_whatsapp_message(
         ai_reply = await chat_reply(history, session_id, channel=channel)
     except Exception as e:
         logger.error("[WhatsApp] chat_reply failed for %s: %r", session_id, e)
-        history.pop()
+        await remove_last_message(session_id)
         await send_whatsapp_message(
             from_number, "Sorry, I'm having trouble right now — try again in a bit."
         )
         return
     llm_ms = int((time.time() - t_llm) * 1000)
 
-    history.append({"role": "assistant", "content": ai_reply})
-    trim_history(history)
+    await append_message(session_id, "assistant", ai_reply)
+    await trim_history(session_id)
 
     t_send = time.time()
     if voice_media_id:
