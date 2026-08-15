@@ -1209,6 +1209,19 @@ async def status():
         },
     }
 
+@app.get("/db-ping")
+async def db_ping():
+    """Keeps Neon's compute awake — /health and /ping never touch Postgres,
+    so a cron job hitting only those does nothing for autosuspend. Neon's
+    free tier suspends compute after ~5 min idle, so point a SEPARATE
+    cron-job.org job at this endpoint every 4 minutes."""
+    try:
+        await DB_POOL.fetchval("SELECT 1")
+        return {"db": "ok"}
+    except Exception as e:
+        logger.error("[db-ping] failed: %r", e)
+        return JSONResponse(status_code=503, content={"db": "error", "detail": str(e)})
+    
 #---------------------------------------------------- whatsapp ------------------------------------------------------------------
 
 # Meta redelivers a webhook if it doesn't get a fast 200 back. The old handler
