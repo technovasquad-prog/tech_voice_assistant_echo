@@ -732,7 +732,6 @@ async def reminder_scheduler_loop() -> None:
                 )
                 for row in due_rows:
                     med = dict(row)
-                                await DB_POOL.execute(
                     try:
                         reminder_text, dosage = med["reminder_text"], med["dosage"]
                         text = (
