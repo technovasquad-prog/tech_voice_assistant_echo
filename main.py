@@ -356,12 +356,17 @@ def truncate_for_voice(
     )
     return result
 
-
 CHANNEL_MAX_TOKENS: dict[str, int] = {
     "voice":    120,   # keep tight — this gets spoken aloud, latency matters too
-    "whatsapp": 700,   # room for a real explanation, well under WhatsApp's msg limit
+    "whatsapp": 700,
     "text":     700,
 }
+
+# Separate, larger budget just for the turn where the model may emit a tool
+# call (e.g. add_reminder). The 120-word voice cap above is meant for the
+# SPOKEN reply, not the JSON tool-call turn — using it for both was
+# silently truncating tool arguments mid-JSON on the voice channel.
+TOOL_CALL_MAX_TOKENS = 300
 
 # Edge TTS voice map — switch voice by detected language prefix
 EDGE_VOICE_MAP: dict[str, str] = {
@@ -395,7 +400,7 @@ async def lifespan(app: FastAPI):
 
     validate_config_or_die()
 
-    DB_POOL = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+    DB_POOL = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=5)
 
     HTTP_CLIENT = httpx.AsyncClient(
         timeout=30,
@@ -541,18 +546,31 @@ async def run_tool_call(name: str, args: dict, session_id: str) -> dict:
                 "will never fire", session_id, reminder_time,
             )
 
-        await ensure_session(session_id)
-        await DB_POOL.execute(
-            """INSERT INTO reminders (id, session_id, reminder_text, dosage, reminder_time, fire_at, status)
-               VALUES ($1, $2, $3, $4, $5, $6, $7)""",
-            med_id, session_id, reminder_text, dosage, reminder_time, fire_at, status,
-        )
+        if status == "failed":
+            logger.warning(
+                "[%s] add_reminder: not saving unparseable reminder_time %r",
+                session_id, reminder_time,
+            )
+        else:
+            await ensure_session(session_id)
+            await DB_POOL.execute(
+                """INSERT INTO reminders (id, session_id, reminder_text, dosage, reminder_time, fire_at, status)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7)""",
+                med_id, session_id, reminder_text, dosage, reminder_time, fire_at, status,
+            )
+
         med = {
             "id": med_id, "session_id": session_id, "reminder_text": reminder_text,
             "dosage": dosage, "reminder_time": reminder_time,
             "fire_at": fire_at.isoformat() if fire_at else None, "status": status,
         }
         logger.info("[%s] tool add_reminder -> %s", session_id, med)
+        if status == "failed":
+            return {
+                "ok": False,
+                "error": f"Could not understand the time {reminder_time!r} — ask the user for a clear 24-hour time.",
+                "reminder": med,
+            }
         return {"ok": True, "reminder": med}
 
     return {"ok": False, "error": f"Unknown tool: {name}"}
@@ -609,6 +627,15 @@ async def stt_groq(audio_bytes: bytes, filename: str = "audio.wav") -> str:
         file=(filename, audio_bytes, None),
     )
     return (transcription.text or "").strip()
+class WhatsAppSendError(RuntimeError):
+    """Carries Meta's error code so callers can tell a transient failure
+    (worth retrying) apart from a permanent one (like being outside the
+    24h customer-service window — retrying that is pointless)."""
+    def __init__(self, message: str, code: int | None = None, subcode: int | None = None):
+        super().__init__(message)
+        self.code = code
+        self.subcode = subcode
+
 
 WHATSAPP_MAX_CHARS = 4096  # hard limit on session text messages, per Meta's Cloud API
 async def send_whatsapp_message(to: str, text: str) -> None:
@@ -647,6 +674,7 @@ async def send_whatsapp_message(to: str, text: str) -> None:
 
     if resp.status_code != 200:
         logger.error("[WhatsApp] send failed %s: %s", resp.status_code, resp.text)
+        code, subcode = None, None
         try:
             err = resp.json().get("error", {})
             code, subcode, msg = err.get("code"), err.get("error_subcode"), err.get("message")
@@ -659,8 +687,10 @@ async def send_whatsapp_message(to: str, text: str) -> None:
                 )
         except Exception:
             pass
-        raise RuntimeError(f"WhatsApp API returned {resp.status_code}")
+        raise WhatsAppSendError(f"WhatsApp API returned {resp.status_code}", code=code, subcode=subcode)
 # ─── REMINDER SCHEDULER ───────────────────────────────────────────────────────
+
+
 
 REMINDER_POLL_SECONDS = 30       # how often the loop checks for due reminders
 REMINDER_MAX_ATTEMPTS = 5        # give up retrying a send after this many failures
@@ -679,12 +709,22 @@ async def reminder_scheduler_loop() -> None:
                 cutoff = now - timedelta(hours=REMINDER_RETENTION_HOURS)
 
                 result = await DB_POOL.execute(
-                    "DELETE FROM reminders WHERE status IN ('sent','failed') AND fire_at < $1",
+                    "DELETE FROM reminders WHERE status IN ('sent','failed','delivered','expired') AND fire_at < $1",
                     cutoff,
                 )
                 deleted = int(result.split()[-1]) if result else 0
                 if deleted:
                     logger.info("[Scheduler] cleaned up %d stale reminder(s)", deleted)
+
+                # ESP32/text-session reminders only get announced when that
+                # session next hits /talk or /chat. If it never does, don't
+                # leave them 'pending' forever — expire after 48h overdue.
+                stale_cutoff = now - timedelta(hours=48)
+                await DB_POOL.execute(
+                    "UPDATE reminders SET status='expired' WHERE status='pending' "
+                    "AND fire_at < $1 AND session_id NOT LIKE 'whatsapp_%'",
+                    stale_cutoff,
+                )
 
                 due_rows = await DB_POOL.fetch(
                     "SELECT * FROM reminders WHERE status = 'pending' AND fire_at <= $1",
@@ -692,47 +732,56 @@ async def reminder_scheduler_loop() -> None:
                 )
                 for row in due_rows:
                     med = dict(row)
-                    reminder_text, dosage = med["reminder_text"], med["dosage"]
-                    text = (
-                        f"⏰ Reminder: take {reminder_text} ({dosage})"
-                        if dosage
-                        else f"⏰ Reminder: {reminder_text}"
-                    )
-
-                    session_id = med["session_id"]
-                    if session_id.startswith("whatsapp_"):
-                        phone = session_id[len("whatsapp_"):]
-                        try:
-                            await send_whatsapp_message(phone, text)
-                        except Exception:
-                            attempts = med["attempts"] + 1
-                            if attempts >= REMINDER_MAX_ATTEMPTS:
                                 await DB_POOL.execute(
-                                    "UPDATE reminders SET status='failed', attempts=$1 WHERE id=$2",
-                                    attempts, med["id"],
-                                )
-                                logger.error(
-                                    "[Scheduler] reminder %s to %s failed %d times — giving up",
-                                    med["id"], phone, attempts,
-                                )
-                            else:
-                                await DB_POOL.execute(
-                                    "UPDATE reminders SET attempts=$1 WHERE id=$2",
-                                    attempts, med["id"],
-                                )
-                                logger.exception(
-                                    "[Scheduler] failed to send reminder %s to %s (attempt %d/%d)",
-                                    med["id"], phone, attempts, REMINDER_MAX_ATTEMPTS,
-                                )
-                            continue
-                        await DB_POOL.execute("UPDATE reminders SET status='sent' WHERE id=$1", med["id"])
-                        logger.info("[Scheduler] sent reminder %s to %s", med["id"], phone)
-                    else:
-                        await DB_POOL.execute("UPDATE reminders SET status='sent' WHERE id=$1", med["id"])
-                        logger.info(
-                            "[Scheduler] reminder %s due but session %r has no push "
-                            "channel; marked sent", med["id"], session_id,
+                    try:
+                        reminder_text, dosage = med["reminder_text"], med["dosage"]
+                        text = (
+                            f"⏰ Reminder: take {reminder_text} ({dosage})"
+                            if dosage
+                            else f"⏰ Reminder: {reminder_text}"
                         )
+
+                        session_id = med["session_id"]
+                        if session_id.startswith("whatsapp_"):
+                            phone = session_id[len("whatsapp_"):]
+                            try:
+                                await send_whatsapp_message(phone, text)
+                            except Exception:
+                                attempts = (med.get("attempts") or 0) + 1
+                                if attempts >= REMINDER_MAX_ATTEMPTS:
+                                    await DB_POOL.execute(
+                                        "UPDATE reminders SET status='failed', attempts=$1 WHERE id=$2",
+                                        attempts, med["id"],
+                                    )
+                                    logger.error(
+                                        "[Scheduler] reminder %s to %s failed %d times — giving up",
+                                        med["id"], phone, attempts,
+                                    )
+                                else:
+                                    await DB_POOL.execute(
+                                        "UPDATE reminders SET attempts=$1 WHERE id=$2",
+                                        attempts, med["id"],
+                                    )
+                                    logger.exception(
+                                        "[Scheduler] failed to send reminder %s to %s (attempt %d/%d)",
+                                        med["id"], phone, attempts, REMINDER_MAX_ATTEMPTS,
+                                    )
+                                continue
+                            await DB_POOL.execute("UPDATE reminders SET status='sent' WHERE id=$1", med["id"])
+                            logger.info("[Scheduler] sent reminder %s to %s", med["id"], phone)
+                        else:
+                            # No push channel (ESP32/text session) — leave it
+                            # 'pending'. It'll be picked up and announced by
+                            # fetch_and_claim_due_reminders() the next time
+                            # this session hits /talk or /chat.
+                            logger.info(
+                                "[Scheduler] reminder %s due for session %r "
+                                "(no push channel) — leaving pending for next check-in",
+                                med["id"], session_id,
+                            )
+                    except Exception:
+                        logger.exception("[Scheduler] unexpected error processing reminder %s", med.get("id"))
+                        continue
             except Exception as e:
                 logger.exception("[Scheduler] error: %r", e)
 
@@ -752,16 +801,37 @@ async def llm_groq(history: list[dict], session_id: str, channel: str = "text") 
     messages = [{"role": "system", "content": get_full_prompt(channel)}] + history
     max_tokens = CHANNEL_MAX_TOKENS.get(channel, CHANNEL_MAX_TOKENS["text"])
 
-    resp = await GROQ_CLIENT.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=messages,
-        max_tokens=max_tokens,
-        tools=GROQ_TOOLS,
-        tool_choice="auto",
-    )
+    model = "llama-3.1-8b-instant" if channel == "voice" else "llama-3.3-70b-versatile"
+
+    try:
+        resp = await GROQ_CLIENT.chat.completions.create(
+            model=model,
+            messages=messages,
+            max_tokens=max(max_tokens, TOOL_CALL_MAX_TOKENS), 
+            tools=GROQ_TOOLS,
+            tool_choice="auto",
+        )
+    except Exception as e:
+        # 8b-instant occasionally emits malformed tool-call syntax and Groq 400s.
+        # Retry once on the reliable 70b model instead of dropping the reminder.
+        if "tool_use_failed" in str(e) and model != "llama-3.3-70b-versatile":
+            logger.warning("[%s] tool_use_failed on %s, retrying on 70b", session_id, model)
+            model = "llama-3.3-70b-versatile"
+            resp = await GROQ_CLIENT.chat.completions.create(
+                model=model,
+                messages=messages,
+               max_tokens=max(max_tokens, TOOL_CALL_MAX_TOKENS),
+                tools=GROQ_TOOLS,
+                tool_choice="auto",
+            )
+        else:
+          raise
+
     msg = resp.choices[0].message
+    reminder_tool_called = False
 
     if msg.tool_calls:
+        reminder_tool_called = True
         messages.append({
             "role": "assistant",
             "content": msg.content or "",
@@ -781,6 +851,10 @@ async def llm_groq(history: list[dict], session_id: str, channel: str = "text") 
             try:
                 args = json.loads(tool_call.function.arguments)
             except (json.JSONDecodeError, TypeError):
+                logger.warning(
+                    "[%s] malformed/truncated tool args from %s: %r",
+                    session_id, model, tool_call.function.arguments,
+                )
                 args = {}
             result = await run_tool_call(tool_call.function.name, args, session_id)
             messages.append({
@@ -789,13 +863,28 @@ async def llm_groq(history: list[dict], session_id: str, channel: str = "text") 
                 "content": json.dumps(result),
             })
         resp = await GROQ_CLIENT.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model=model,
             messages=messages,
             max_tokens=max_tokens,
         )
         msg = resp.choices[0].message
 
-    return (msg.content or "").strip()
+    final_reply = (msg.content or "").strip()
+
+    # Safety net: the model sometimes confirms a reminder in prose without
+    # ever calling add_reminder this turn. That's silent data loss — nothing
+    # throws, the turn "succeeds," but no row lands in the table. This won't
+    # block the reply (the prose may still be conversationally fine, e.g. a
+    # past-tense reference to an earlier reminder) — it just logs so we can
+    # see how often it actually happens and decide if it needs a stronger fix.
+    if not reminder_tool_called and re.search(r"\b(remind|reminder)\b", final_reply, re.I) \
+            and re.search(r"\b(set|saved|done|added|noted|got it|will remind)\b", final_reply, re.I):
+        logger.warning(
+            "[%s] possible hallucinated reminder confirmation (no tool call "
+            "this turn) on model %s: %r", session_id, model, final_reply,
+        )
+
+    return final_reply
 
 
 async def chat_reply(history: list[dict], session_id: str, channel: str = "text") -> str:
@@ -923,6 +1012,12 @@ async def chat(
     """
     t_start = time.time()
     session_id = x_session_id or "default"
+    if x_session_id is None:
+        logger.warning(
+            "[/chat] no X-Session-ID header — falling back to shared 'default' "
+            "session. Any device/client missing this header shares reminders "
+            "and conversation history with every other client that also omits it."
+        )
 
     channel = _normalize_channel(x_channel) if x_channel else "text"
     if channel not in CHANNEL_PROMPTS:
@@ -933,7 +1028,20 @@ async def chat(
         raise HTTPException(status_code=400, detail="Empty text")
 
     await append_message(session_id, "user", text.strip())
+
+    due = await fetch_and_claim_due_reminders(session_id)
     history = await get_history(session_id)
+    if due:
+        note = "; ".join(
+            r["reminder_text"] + (f" ({r['dosage']})" if r["dosage"] else "")
+            for r in due
+        )
+        history.append({
+            "role": "system",
+            "content": f"The user has {len(due)} reminder(s) due right now — "
+                       f"mention them briefly at the start of your reply: {note}",
+        })
+
     t2 = time.time()
     ai_reply = await chat_reply(history, session_id, channel=channel)
     llm_ms = int((time.time() - t2) * 1000)
@@ -962,6 +1070,24 @@ def safe_header_value(text: str) -> str:
     except UnicodeEncodeError:
         return urllib.parse.quote(text)
 # ─── /talk — VOICE IN, VOICE OUT (ESP32 primary endpoint) ────────────────────
+
+async def fetch_and_claim_due_reminders(session_id: str) -> list[dict]:
+    """For non-push channels (ESP32/voice): grab any due reminders for this
+    session and atomically mark them 'delivered' so they're only announced
+    once, even if /talk is called again before the scheduler's cleanup runs."""
+    rows = await DB_POOL.fetch(
+        """UPDATE reminders
+           SET status = 'delivered'
+           WHERE id IN (
+               SELECT id FROM reminders
+               WHERE session_id = $1 AND status = 'pending' AND fire_at <= now()
+               FOR UPDATE SKIP LOCKED
+           )
+           RETURNING id, reminder_text, dosage""",
+        session_id,
+    )
+    return [dict(r) for r in rows]
+
 @app.post("/talk")
 async def talk(
     audio:        UploadFile             = File(...),
@@ -984,8 +1110,16 @@ async def talk(
     """
     t_start = time.time()
     session_id = x_session_id or "default"
+    if x_session_id is None:
+        logger.warning(
+            "[/talk] no X-Session-ID header — falling back to shared 'default' "
+            "session. Any device/client missing this header shares reminders "
+            "and conversation history with every other client that also omits it."
+        )
+
 # ── 1. Stream-read with a size cap, so an oversized upload is rejected
     #    before the full payload is ever held in memory ────────────────────
+
     CHUNK_SIZE = 1024 * 1024  # 1MB per read
     chunks = bytearray()
     while True:
@@ -1010,6 +1144,7 @@ async def talk(
         wav_bytes = build_wav_header(audio_bytes, sample_rate=16000, channels=1, bits=16)
 
   # ── 2. STT ───────────────────────────────────────────────────────────────
+
     t1 = time.time()
     try:
         transcript = await stt_groq(wav_bytes)
@@ -1022,11 +1157,23 @@ async def talk(
     logger.info("[%s] /talk STT %dms -> %r", session_id, stt_ms, transcript)
 
   
-  
-    # ── 3. LLM ───────────────────────────────────────────────────────────────
+  # ── 3. LLM ───────────────────────────────────────────────────────────────
 
     await append_message(session_id, "user", transcript.strip())
+
+    due = await fetch_and_claim_due_reminders(session_id)
     history = await get_history(session_id)
+    if due:
+        note = "; ".join(
+            r["reminder_text"] + (f" ({r['dosage']})" if r["dosage"] else "")
+            for r in due
+        )
+        history.append({
+            "role": "system",
+            "content": f"The user has {len(due)} reminder(s) due right now — "
+                       f"mention them briefly at the start of your reply: {note}",
+        })
+
     t2 = time.time()
     ai_reply = await chat_reply(history, session_id, channel="voice")
     llm_ms = int((time.time() - t2) * 1000)
@@ -1037,6 +1184,8 @@ async def talk(
     ai_reply_for_tts = truncate_for_voice(ai_reply)
     if ai_reply_for_tts != ai_reply:
         logger.warning("[%s] /talk voice reply truncated before TTS", session_id)
+
+        
 
     # ── 4. TTS ───────────────────────────────────────────────────────────────
     t3 = time.time()
@@ -1072,6 +1221,57 @@ async def talk(
             "X-Latency-Total": str(total_ms),
         },
     )
+@app.get("/due-check")
+async def due_check(x_session_id: str | None = Header(default=None)):
+    session_id = x_session_id or "default"
+    if x_session_id is None:
+        logger.warning(
+            "[/due-check] no X-Session-ID header — falling back to shared "
+            "'default' session, so due reminders may be checked against the "
+            "wrong session."
+        )
+    due = await fetch_and_claim_due_reminders(session_id)
+
+    if not due:
+        return {"due": [], "announcement": None}
+
+    parts = [
+        r["reminder_text"] + (f", {r['dosage']}" if r["dosage"] else "")
+        for r in due
+    ]
+    if len(parts) == 1:
+        announcement = f"Reminder: {parts[0]}."
+    else:
+        announcement = "You have some reminders: " + "; ".join(parts) + "."
+
+    return {"due": due, "announcement": announcement}
+
+class SpeakRequest(BaseModel):
+    text: str = Field(..., max_length=500)
+
+@app.post("/speak-text")
+async def speak_text(
+    body: SpeakRequest,
+    format: Literal["wav", "mp3"] = Query(default="wav"),
+):
+    """Text -> audio, no STT, no LLM. Used by /due-check announcements
+    and anything else that needs Echo's voice on arbitrary short text
+    without a full conversational turn."""
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Empty text")
+
+    text_for_tts = truncate_for_voice(text)
+    mp3_bytes = await synthesise(text_for_tts)
+
+    if format == "wav":
+        out_bytes = await mp3_to_wav_bytes(mp3_bytes)
+        media_type = "audio/wav"
+    else:
+        out_bytes = mp3_bytes
+        media_type = "audio/mpeg"
+
+    return Response(content=out_bytes, media_type=media_type)
 # ─── AUTH (admin-only routes) ─────────────────────────────────────────────────
 
 def verify_admin_key(x_api_key: str = Header(None)):
@@ -1165,6 +1365,7 @@ async def get_reminders(session_id: str | None = None):
 @app.get("/check-reminders", dependencies=[Depends(verify_admin_key)])
 async def check_reminders(current_time: str):
     """Check which reminders are due at the given time (HH:MM)."""
+    current_time = normalize_reminder_time(current_time)
     rows = await DB_POOL.fetch(
         "SELECT id, reminder_text, dosage FROM reminders WHERE reminder_time = $1 AND status = 'pending'",
         current_time,
