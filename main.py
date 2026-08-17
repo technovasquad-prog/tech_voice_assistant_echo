@@ -800,7 +800,7 @@ async def llm_groq(history: list[dict], session_id: str, channel: str = "text") 
     messages = [{"role": "system", "content": get_full_prompt(channel)}] + history
     max_tokens = CHANNEL_MAX_TOKENS.get(channel, CHANNEL_MAX_TOKENS["text"])
 
-    model = "llama-3.1-8b-instant" if channel == "voice" else "llama-3.3-70b-versatile"
+    model = "openai/gpt-oss-20b" if channel == "voice" else "openai/gpt-oss-120b"
 
     try:
         resp = await GROQ_CLIENT.chat.completions.create(
@@ -811,11 +811,11 @@ async def llm_groq(history: list[dict], session_id: str, channel: str = "text") 
             tool_choice="auto",
         )
     except Exception as e:
-        # 8b-instant occasionally emits malformed tool-call syntax and Groq 400s.
-        # Retry once on the reliable 70b model instead of dropping the reminder.
-        if "tool_use_failed" in str(e) and model != "llama-3.3-70b-versatile":
-            logger.warning("[%s] tool_use_failed on %s, retrying on 70b", session_id, model)
-            model = "llama-3.3-70b-versatile"
+        # gpt-oss-20b occasionally emits malformed tool-call syntax and Groq 400s.
+        # Retry once on the larger model instead of dropping the reminder.
+        if "tool_use_failed" in str(e) and model != "openai/gpt-oss-120b":
+            logger.warning("[%s] tool_use_failed on %s, retrying on gpt-oss-120b", session_id, model)
+            model = "openai/gpt-oss-120b"
             resp = await GROQ_CLIENT.chat.completions.create(
                 model=model,
                 messages=messages,
@@ -1401,7 +1401,7 @@ async def status():
         "total_profiles":  active_sessions,
         "providers": {
             "stt": STT_PROVIDER,
-            "llm": f"{LLM_PROVIDER}/llama-3.3-70b-versatile",
+            "llm": f"{LLM_PROVIDER}/gpt-oss-120b",
             "tts": TTS_PROVIDER,
         },
         "keys_configured": {
