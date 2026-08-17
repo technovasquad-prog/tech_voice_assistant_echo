@@ -831,21 +831,7 @@ async def llm_groq(history: list[dict], session_id: str, channel: str = "text") 
 
     if msg.tool_calls:
         reminder_tool_called = True
-        messages.append({
-            "role": "assistant",
-            "content": msg.content or "",
-            "tool_calls": [
-                {
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {
-                        "name": tc.function.name,
-                        "arguments": tc.function.arguments,
-                    },
-                }
-                for tc in msg.tool_calls
-            ],
-        })
+        tool_results = []
         for tool_call in msg.tool_calls:
             try:
                 args = json.loads(tool_call.function.arguments)
@@ -856,33 +842,31 @@ async def llm_groq(history: list[dict], session_id: str, channel: str = "text") 
                 )
                 args = {}
             result = await run_tool_call(tool_call.function.name, args, session_id)
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": json.dumps(result),
-            })
-        resp = await GROQ_CLIENT.chat.completions.create(
-            model=model,
-            messages=messages,
-            max_tokens=max_tokens,
-        )
-        msg = resp.choices[0].message
+            tool_results.append(result)
+
+        # Build the confirmation locally instead of a second Groq round-trip —
+        # saves ~400-600ms on every reminder-setting turn.
+        successes = [r for r in tool_results if r.get("ok")]
+        failures = [r for r in tool_results if not r.get("ok")]
+
+        if successes and not failures:
+            parts = []
+            for r in successes:
+                rem = r["reminder"]
+                text = rem["reminder_text"]
+                if rem.get("dosage"):
+                    text += f" ({rem['dosage']})"
+                parts.append(f"{text} at {rem['reminder_time']}")
+            final_reply = "Got it — I'll remind you about " + "; ".join(parts) + "."
+        elif successes and failures:
+            final_reply = "Set some of those reminders, but one didn't go through — want me to retry it?"
+        else:
+            final_reply = "That reminder didn't go through — want me to try again?"
+
+        logger.info("[%s] tool-call turn resolved locally -> %r", session_id, final_reply)
+        return final_reply
 
     final_reply = (msg.content or "").strip()
-
-    # Safety net: the model sometimes confirms a reminder in prose without
-    # ever calling add_reminder this turn. That's silent data loss — nothing
-    # throws, the turn "succeeds," but no row lands in the table. This won't
-    # block the reply (the prose may still be conversationally fine, e.g. a
-    # past-tense reference to an earlier reminder) — it just logs so we can
-    # see how often it actually happens and decide if it needs a stronger fix.
-    if not reminder_tool_called and re.search(r"\b(remind|reminder)\b", final_reply, re.I) \
-            and re.search(r"\b(set|saved|done|added|noted|got it|will remind)\b", final_reply, re.I):
-        logger.warning(
-            "[%s] possible hallucinated reminder confirmation (no tool call "
-            "this turn) on model %s: %r", session_id, model, final_reply,
-        )
-
     return final_reply
 
 
