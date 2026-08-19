@@ -34,7 +34,7 @@ load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
-__version__ = "main"
+__version__ = "_main_"
 
 
 logging.basicConfig(
