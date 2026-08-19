@@ -623,7 +623,7 @@ async def stt_groq(audio_bytes: bytes, filename: str = "audio.wav") -> str:
     if GROQ_CLIENT is None:
         raise RuntimeError("Groq client not initialized — GROQ_API_KEY missing")
     transcription = await GROQ_CLIENT.audio.transcriptions.create(
-        model="whisper-large-v3-turbo",
+        model="openai/gpt-oss-120b",
         file=(filename, audio_bytes, None),
     )
     return (transcription.text or "").strip()
