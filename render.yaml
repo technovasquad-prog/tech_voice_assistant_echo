@@ -1,7 +1,7 @@
 databases:
   - name: echo-db
     databaseName: echo_dev
-    plan: free   # match whatever plan you picked in step 1
+    plan: free
 
 services:
   - type: web
@@ -17,21 +17,25 @@ services:
           name: echo-db
           property: connectionString
 
-      # ── Required — Groq powers STT, LLM, and tool-calling ────────────
+      # ── Groq (Powers Whisper STT & Fallback LLM) ─────────────────────
       - key: GROQ_API_KEY
         sync: false
 
-      # ── Provider selection (optional, these are already the defaults) ─
-      - key: STT_PROVIDER
-        value: groq
+      # ── Cerebras (Ultra-Fast 1,800 T/sec Voice Engine) ───────────────
+      - key: CEREBRAS_API_KEY
+        sync: false
+
+      # ── Provider selection ───────────────────────────────────────────
       - key: LLM_PROVIDER
+        value: cerebras
+      - key: STT_PROVIDER
         value: groq
       - key: TTS_PROVIDER
         value: edge
       - key: TTS_VOICE
         value: en-US-JennyNeural
 
-      # ── WhatsApp Cloud API — required for /webhook to work ────────────
+      # ── WhatsApp Cloud API ───────────────────────────────────────────
       - key: WHATSAPP_VERIFY_TOKEN
         sync: false
       - key: WHATSAPP_ACCESS_TOKEN
@@ -39,16 +43,15 @@ services:
       - key: WHATSAPP_PHONE_NUMBER_ID
         sync: false
 
-      # ── Admin routes (/sessions, /reminders, /reminder, /clear/{id}) ──
+      # ── Admin Routes ─────────────────────────────────────────────────
       - key: ADMIN_API_KEY
         sync: false
 
-      # ── Reminders — HH:MM you type is matched in this zone, since
-      #    Render's server clock is UTC ─────────────────────────────────
+      # ── Timezone ─────────────────────────────────────────────────────
       - key: REMINDER_TIMEZONE
         value: Asia/Kolkata
 
-      # ── Hardening — all optional, safe defaults already in code ───────
+      # ── Hardening ────────────────────────────────────────────────────
       - key: LOG_LEVEL
         value: INFO
       - key: ALLOWED_ORIGINS
